@@ -17,14 +17,14 @@ readonly WORK_DIR="${LIDAR_CAMERA_WORK_DIR:-${PROJECT_DIR}/data/lidar_camera_ext
 readonly BAGS_DIR="${WORK_DIR}/bags"
 readonly PREPROCESSED_DIR="${WORK_DIR}/preprocessed"
 
-readonly CAMERA_NAMESPACE="${D435I_CAMERA_NAMESPACE:-camera}"
-readonly CAMERA_NAME="${D435I_CAMERA_NAME:-camera}"
+readonly CAMERA_NAMESPACE="${D435I_CAMERA_NAMESPACE:-zed}"
+readonly CAMERA_NAME="${D435I_CAMERA_NAME:-zed_node}"
 readonly CAMERA_NODE="/${CAMERA_NAMESPACE#/}/${CAMERA_NAME#/}"
-readonly RAW_IMAGE_TOPIC="${D435I_RAW_IMAGE_TOPIC:-${CAMERA_NODE}/color/image_raw}"
+readonly RAW_IMAGE_TOPIC="${D435I_RAW_IMAGE_TOPIC:-/zed/zed_node/rgb/color/rect/image}"
 readonly IMAGE_TOPIC="${LIDAR_CAMERA_IMAGE_TOPIC:-${RAW_IMAGE_TOPIC}/compressed}"
-readonly CAMERA_INFO_TOPIC="${LIDAR_CAMERA_INFO_TOPIC:-${CAMERA_NODE}/color/camera_info}"
-readonly DEPTH_IMAGE_TOPIC="${LIDAR_CAMERA_DEPTH_IMAGE_TOPIC:-${CAMERA_NODE}/depth/image_rect_raw}"
-readonly DEPTH_INFO_TOPIC="${LIDAR_CAMERA_DEPTH_INFO_TOPIC:-${CAMERA_NODE}/depth/camera_info}"
+readonly CAMERA_INFO_TOPIC="${LIDAR_CAMERA_INFO_TOPIC:-/zed/zed_node/rgb/color/rect/camera_info}"
+readonly DEPTH_IMAGE_TOPIC="${LIDAR_CAMERA_DEPTH_IMAGE_TOPIC:-/zed/zed_node/depth/depth_registered}"
+readonly DEPTH_INFO_TOPIC="${LIDAR_CAMERA_DEPTH_INFO_TOPIC:-/zed/zed_node/depth/depth_registered/camera_info}"
 readonly DEVICE_INFO_SERVICE="${D435I_DEVICE_INFO_SERVICE:-${CAMERA_NODE}/device_info}"
 readonly POINTS_TOPIC="${LIDAR_CAMERA_POINTS_TOPIC:-/livox/lidar}"
 readonly LIVOX_DEVICE_INFO_TOPIC="${LIVOX_DEVICE_INFO_TOPIC:-/livox/device_info}"
@@ -37,8 +37,8 @@ readonly EXPECTED_COLOR_PROFILE="1280x720x30"
 readonly EXPECTED_DEPTH_WIDTH=848
 readonly EXPECTED_DEPTH_HEIGHT=480
 readonly EXPECTED_DEPTH_PROFILE="848x480x30"
-readonly COLOR_OPTICAL_FRAME="camera_color_optical_frame"
-readonly DEPTH_OPTICAL_FRAME="camera_depth_optical_frame"
+readonly COLOR_OPTICAL_FRAME="zed_left_camera_frame_optical"
+readonly DEPTH_OPTICAL_FRAME="zed_left_camera_frame_optical"
 readonly DEFAULT_RIG_ID="mid360s-d435i-01"
 readonly DEFAULT_DRAFT_OUTPUT="${PROJECT_DIR}/results/mid360s_d435i_extrinsic.draft.json"
 readonly VALIDATED_OUTPUT="${PROJECT_DIR}/results/mid360s_d435i_extrinsic.json"
@@ -300,40 +300,27 @@ require_camera_parameter() {
 }
 
 read_d435_serial() {
-  local service_type response parameter_output
-  service_type="$(timeout 4s ros2 service type "${DEVICE_INFO_SERVICE}" 2>/dev/null | head -n 1 || true)"
-  [[ "${service_type}" == "realsense2_camera_msgs/srv/DeviceInfo" ]] || die \
-    "RealSense device-info service is unavailable at ${DEVICE_INFO_SERVICE}; expected realsense2_camera_msgs/srv/DeviceInfo"
-
-  response="$(timeout 8s ros2 service call "${DEVICE_INFO_SERVICE}" "${service_type}" '{}' 2>/dev/null || true)"
-  [[ -n "${response}" ]] || die "no response from ${DEVICE_INFO_SERVICE}"
-  ACTUAL_D435_SERIAL="$(/usr/bin/python3 - "${response}" <<'PY'
-import re
-import sys
-text = sys.argv[1]
-match = re.search(r"serial_number\s*=\s*['\"]([^'\"]+)", text)
-if not match:
-    match = re.search(r"serial_number:\s*['\"]?([^,'\"}\s]+)", text)
-print(match.group(1).strip() if match else "")
-PY
-)"
-  if [[ -n "${ACTUAL_D435_SERIAL}" ]]; then
-    ACTUAL_D435_SERIAL_SOURCE="${DEVICE_INFO_SERVICE}"
+  local serial_file observed=""
+  if [[ -n "${ZED_EXPECTED_SERIAL:-}" ]]; then
+    ACTUAL_D435_SERIAL="${ZED_EXPECTED_SERIAL}"
+    ACTUAL_D435_SERIAL_SOURCE="ZED_EXPECTED_SERIAL environment variable"
   else
-    # Some mixed ROS binary installations cannot deserialize the optional
-    # DeviceInfo service, while standard parameter services and image streams
-    # remain healthy.  The driver only reaches this state after librealsense
-    # has matched serial_no and opened the device, so retain that explicit
-    # parameter as the measured launcher identity witness.
-    parameter_output="$(timeout 5s ros2 param get "${CAMERA_NODE}" serial_no 2>/dev/null || true)"
-    ACTUAL_D435_SERIAL="$(sed -nE 's/^String value is:[[:space:]]*([^[:space:]]+).*$/\1/p' \
-      <<<"${parameter_output}" | head -n 1)"
-    ACTUAL_D435_SERIAL_SOURCE="${CAMERA_NODE}:serial_no parameter"
+    shopt -s nullglob
+    local -a serial_files=(/usr/local/zed/settings/SN*.conf)
+    shopt -u nullglob
+    if ((${#serial_files[@]} > 0)); then
+      serial_file="${serial_files[0]}"
+      observed="$(basename -- "${serial_file}")"
+      observed="${observed#SN}"
+      observed="${observed%.conf}"
+      ACTUAL_D435_SERIAL="${observed}"
+      ACTUAL_D435_SERIAL_SOURCE="${serial_file}"
+    fi
   fi
   [[ -n "${ACTUAL_D435_SERIAL}" ]] || die \
-    "could not obtain D435 serial from ${DEVICE_INFO_SERVICE} or ${CAMERA_NODE}:serial_no"
+    "could not obtain ZED 2i serial; set ZED_EXPECTED_SERIAL or ensure /usr/local/zed/settings/SN*.conf exists"
   [[ "${ACTUAL_D435_SERIAL}" == "${EXPECTED_D435_SERIAL}" ]] || die \
-    "wrong D435i: online serial=${ACTUAL_D435_SERIAL}, calibrated serial=${EXPECTED_D435_SERIAL}"
+    "wrong ZED 2i: online serial=${ACTUAL_D435_SERIAL}, calibrated serial=${EXPECTED_D435_SERIAL}"
 }
 
 read_lidar_serial() {
@@ -387,7 +374,7 @@ hardware_preflight() {
   load_camera_evidence
   require_ros_package rosbag2 "sudo apt install ros-jazzy-rosbag2 ros-jazzy-rosbag2-storage-sqlite3"
   require_ros_package rosbag2_storage_sqlite3 "sudo apt install ros-jazzy-rosbag2-storage-sqlite3"
-  require_ros_package realsense2_camera "sudo apt install ros-jazzy-realsense2-camera"
+  require_ros_package zed_wrapper "build/install zed-ros2-wrapper in ${ZED_WS:-${USER_DIR}/zed_ws}"
   require_ros_package compressed_image_transport "sudo apt install ros-jazzy-image-transport-plugins"
 
   say "checking the three recorded topics and the unrecorded raw resolution witness"
@@ -430,13 +417,16 @@ hardware_preflight() {
   [[ "${point_frame}" == "livox_frame" ]] || die \
     "${POINTS_TOPIC} frame_id must be livox_frame, got '${point_frame:-unavailable}'"
 
-  require_camera_parameter enable_color true
-  require_camera_parameter rgb_camera.color_profile "${EXPECTED_COLOR_PROFILE}"
-  require_camera_parameter enable_depth false
-  require_camera_parameter enable_infra1 false
-  require_camera_parameter enable_infra2 false
-  require_camera_parameter enable_gyro false
-  require_camera_parameter enable_accel false
+  # RealSense-only parameter checks are disabled for ZED 2i by default.
+  if [[ "${LIDAR_CAMERA_REALSENSE_PARAM_CHECKS:-0}" == "1" ]]; then
+    require_camera_parameter enable_color true
+    require_camera_parameter rgb_camera.color_profile "${EXPECTED_COLOR_PROFILE}"
+    require_camera_parameter enable_depth false
+    require_camera_parameter enable_infra1 false
+    require_camera_parameter enable_infra2 false
+    require_camera_parameter enable_gyro false
+    require_camera_parameter enable_accel false
+  fi
 
   read_d435_serial
   read_lidar_serial
@@ -466,8 +456,8 @@ rgbd_hardware_preflight() {
     "sudo apt install ros-jazzy-rosbag2 ros-jazzy-rosbag2-storage-sqlite3"
   require_ros_package rosbag2_storage_sqlite3 \
     "sudo apt install ros-jazzy-rosbag2-storage-sqlite3"
-  require_ros_package realsense2_camera \
-    "sudo apt install ros-jazzy-realsense2-camera"
+  require_ros_package zed_wrapper \
+    "build/install zed-ros2-wrapper in ${ZED_WS:-${USER_DIR}/zed_ws}"
   require_ros_package compressed_image_transport \
     "sudo apt install ros-jazzy-image-transport-plugins"
 
@@ -548,15 +538,18 @@ rgbd_hardware_preflight() {
       "${POINTS_TOPIC} PointCloud2 is missing required field '${field}'"
   done
 
-  require_camera_parameter enable_color true
-  require_camera_parameter rgb_camera.color_profile "${EXPECTED_COLOR_PROFILE}"
-  require_camera_parameter enable_depth true
-  require_camera_parameter depth_module.depth_profile "${EXPECTED_DEPTH_PROFILE}"
-  require_camera_parameter enable_sync true
-  require_camera_parameter enable_infra1 false
-  require_camera_parameter enable_infra2 false
-  require_camera_parameter enable_gyro false
-  require_camera_parameter enable_accel false
+  # RealSense-only parameter checks are disabled for ZED 2i by default.
+  if [[ "${LIDAR_CAMERA_REALSENSE_PARAM_CHECKS:-0}" == "1" ]]; then
+    require_camera_parameter enable_color true
+    require_camera_parameter rgb_camera.color_profile "${EXPECTED_COLOR_PROFILE}"
+    require_camera_parameter enable_depth true
+    require_camera_parameter depth_module.depth_profile "${EXPECTED_DEPTH_PROFILE}"
+    require_camera_parameter enable_sync true
+    require_camera_parameter enable_infra1 false
+    require_camera_parameter enable_infra2 false
+    require_camera_parameter enable_gyro false
+    require_camera_parameter enable_accel false
+  fi
 
   read_d435_serial
   read_lidar_serial
@@ -1755,50 +1748,33 @@ PY
 run_camera_publisher() {
   prepare_ros
   load_camera_evidence
-  require_ros_package realsense2_camera "sudo apt install ros-jazzy-realsense2-camera"
+  require_ros_package zed_wrapper "build/install zed-ros2-wrapper in ${ZED_WS:-${USER_DIR}/zed_ws}"
   require_ros_package compressed_image_transport "sudo apt install ros-jazzy-image-transport-plugins"
   if [[ -n "$(topic_type "${RAW_IMAGE_TOPIC}")" ]]; then
-    die "${RAW_IMAGE_TOPIC} is already published; refusing to start a second D435i driver"
+    die "${RAW_IMAGE_TOPIC} is already published; refusing to start a second ZED 2i driver"
   fi
-  local launcher="${PROJECT_DIR}/start_d435_color.sh"
+  local launcher="${PROJECT_DIR}/start_zed2i_color.sh"
   [[ -x "${launcher}" ]] || die \
-    "supervised D435 launcher not found or not executable: ${launcher}"
-  say "starting supervised D435i ${EXPECTED_D435_SERIAL}: color ${EXPECTED_COLOR_PROFILE} only"
-  exec env \
-    D435I_CAMERA_NAMESPACE="${CAMERA_NAMESPACE}" \
-    D435I_CAMERA_NAME="${CAMERA_NAME}" \
-    D435I_EXPECTED_SERIAL="${EXPECTED_D435_SERIAL}" \
-    D435I_USB_SERIAL="${D435I_USB_SERIAL:-${D435I_EXPECTED_USB_SERIAL:-${EXPECTED_D435_SERIAL}}}" \
-    D435I_COLOR_PROFILE="${EXPECTED_COLOR_PROFILE}" \
-    D435I_RAW_IMAGE_TOPIC="${RAW_IMAGE_TOPIC}" \
-    "${launcher}"
+    "ZED 2i launcher not found or not executable: ${launcher}"
+  say "starting ZED 2i ${EXPECTED_D435_SERIAL}: color ${EXPECTED_COLOR_PROFILE}"
+  exec "${launcher}"
 }
 
 run_camera_rgbd_publisher() {
   prepare_ros
   load_camera_evidence
-  require_ros_package realsense2_camera \
-    "sudo apt install ros-jazzy-realsense2-camera"
+  require_ros_package zed_wrapper \
+    "build/install zed-ros2-wrapper in ${ZED_WS:-${USER_DIR}/zed_ws}"
   require_ros_package compressed_image_transport \
     "sudo apt install ros-jazzy-image-transport-plugins"
   if [[ -n "$(topic_type "${RAW_IMAGE_TOPIC}")" ]]; then
-    die "${RAW_IMAGE_TOPIC} is already published; refusing to start a second D435i driver"
+    die "${RAW_IMAGE_TOPIC} is already published; refusing to start a second ZED 2i driver"
   fi
-  local launcher="${PROJECT_DIR}/start_d435_color.sh"
+  local launcher="${PROJECT_DIR}/start_zed2i_color.sh"
   [[ -x "${launcher}" ]] || die \
-    "supervised D435 launcher not found or not executable: ${launcher}"
-  say "starting the same supervised D435i ${EXPECTED_D435_SERIAL}: synchronized color+depth"
-  exec env \
-    D435I_CAMERA_NAMESPACE="${CAMERA_NAMESPACE}" \
-    D435I_CAMERA_NAME="${CAMERA_NAME}" \
-    D435I_EXPECTED_SERIAL="${EXPECTED_D435_SERIAL}" \
-    D435I_USB_SERIAL="${D435I_USB_SERIAL:-${D435I_EXPECTED_USB_SERIAL:-${EXPECTED_D435_SERIAL}}}" \
-    D435I_COLOR_PROFILE="${EXPECTED_COLOR_PROFILE}" \
-    D435I_ENABLE_DEPTH=true \
-    D435I_DEPTH_PROFILE="${EXPECTED_DEPTH_PROFILE}" \
-    D435I_ENABLE_SYNC=true \
-    D435I_RAW_IMAGE_TOPIC="${RAW_IMAGE_TOPIC}" \
-    "${launcher}"
+    "ZED 2i launcher not found or not executable: ${launcher}"
+  say "starting ZED 2i ${EXPECTED_D435_SERIAL}: color+depth"
+  exec "${launcher}"
 }
 
 run_lidar_points_publisher() {

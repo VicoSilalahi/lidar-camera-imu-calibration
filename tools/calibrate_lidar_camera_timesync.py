@@ -35,7 +35,7 @@ MATCH_EQUATION = (
     "R_d435gyro_livoximu * omega_livox(t_livox) + bias"
 )
 DEFAULT_LIVOX_TOPIC = "/livox/imu"
-DEFAULT_D435I_TOPIC = "/camera/camera/gyro/sample"
+DEFAULT_D435I_TOPIC = "/zed/zed_node/imu/data"
 
 
 class TimesyncError(RuntimeError):
